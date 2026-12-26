@@ -27,12 +27,20 @@ export async function onRequest(context) {
     return jsonResponse({ error: "Invalid JSON" }, 400);
   }
 
-  const name = String(body.name || "").trim();
-  const email = String(body.email || "").trim();
-  const subject = String(body.subject || "Website contact").trim();
-  const message = String(body.message || "").trim();
+  // Security check: only a visitor who passed the Turnstile challenge on the
+  // website may send mail. This runs before anything touches Zoho.
+  const securityCheck = await verifyTurnstile(env, request, body);
+  if (!securityCheck.ok) {
+    console.log("Security check rejected:", securityCheck.reason);
+    return jsonResponse({ error: securityCheck.error }, securityCheck.status);
+  }
 
-  console.log("Form data:", { name, email, subject, hasMessage: !!message });
+  const name = singleLine(body.name).slice(0, 100);
+  const email = singleLine(body.email).slice(0, 255);
+  const subject = singleLine(body.subject || "Website contact").slice(0, 150);
+  const message = String(body.message || "").trim().slice(0, 5000);
+
+  console.log("Form data:", { hasName: !!name, hasEmail: !!email, subject, hasMessage: !!message });
 
   // Validate
   if (!name || !email || !message) {
@@ -100,6 +108,60 @@ export async function onRequest(context) {
       message: err.message
     }, 502);
   }
+}
+
+const TURNSTILE_VERIFY_URL = "https://challenges.cloudflare.com/turnstile/v0/siteverify";
+const ALLOWED_HOSTNAMES = ["geoconsultants.eu", "www.geoconsultants.eu", "geoconsultants.pages.dev"];
+
+async function verifyTurnstile(env, request, body) {
+  const secret = envValue(env, [
+    "TURNSTILE_SECRET_KEY",
+    "TURNSTILE_SECRET",
+    "CF_TURNSTILE_SECRET_KEY",
+    "CF_TURNSTILE_SECRET"
+  ]);
+  // Fail closed: without the secret nothing can be verified, so nothing is sent.
+  if (!secret) {
+    return { ok: false, status: 503, error: "Security check is not configured", reason: "missing TURNSTILE_SECRET_KEY" };
+  }
+
+  const token = String(body?.token || body?.["cf-turnstile-response"] || "").trim();
+  if (!token || token.length > 2048) {
+    return { ok: false, status: 403, error: "Security check failed", reason: "missing or oversized token" };
+  }
+
+  const form = new URLSearchParams({ secret, response: token });
+  const ip = request.headers.get("CF-Connecting-IP");
+  if (ip) form.set("remoteip", ip);
+
+  let outcome;
+  try {
+    const response = await fetch(TURNSTILE_VERIFY_URL, {
+      method: "POST",
+      headers: { "Content-Type": "application/x-www-form-urlencoded" },
+      body: form.toString()
+    });
+    outcome = safeJsonParse(await response.text());
+  } catch (err) {
+    return { ok: false, status: 503, error: "Security check unavailable", reason: err?.message || "network error" };
+  }
+
+  if (outcome?.success !== true) {
+    const codes = Array.isArray(outcome?.["error-codes"]) ? outcome["error-codes"].join(",") : "no outcome";
+    return { ok: false, status: 403, error: "Security check failed", reason: codes };
+  }
+
+  const hostname = String(outcome.hostname || "").toLowerCase();
+  const hostnameAllowed = ALLOWED_HOSTNAMES.includes(hostname) || hostname.endsWith(".geoconsultants.pages.dev");
+  if (!hostnameAllowed) {
+    return { ok: false, status: 403, error: "Security check failed", reason: `token issued for ${hostname || "unknown host"}` };
+  }
+
+  return { ok: true };
+}
+
+function singleLine(value) {
+  return String(value || "").replace(/[\r\n]+/g, " ").trim();
 }
 
 function getZohoConfig(env) {
